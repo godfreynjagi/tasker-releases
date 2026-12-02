@@ -1,0 +1,63 @@
+name: Build Tasker v1 (Windows & Mac)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.2)"
+        required: true
+        default: "v1.2"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt pyinstaller
+      - run: pyinstaller --onefile --windowed --collect-submodules=pynput --collect-submodules=mss --hidden-import=PIL._tkinter_finder --name TaskerOverlay tasker_overlay.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: dist/TaskerOverlay.exe
+
+  build-mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt pyinstaller
+      - run: |
+          pyinstaller --windowed --noconfirm --clean \
+            --osx-bundle-identifier com.georesumes.tasker \
+            --collect-submodules=pynput --collect-submodules=mss \
+            --hidden-import=PIL._tkinter_finder \
+            --name TaskerOverlay tasker_overlay.py
+          hdiutil create -volname "Tasker v1 Overlay" -srcfolder dist/TaskerOverlay.app -ov -format UDZO dist/TaskerOverlay-Mac.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-dmg
+          path: dist/TaskerOverlay-Mac.dmg
+
+  release:
+    needs: [build-windows, build-mac]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: "Tasker ${{ inputs.tag }} (Windows & macOS)"
+          files: |
+            artifacts/TaskerOverlay.exe
+            artifacts/TaskerOverlay-Mac.dmg
