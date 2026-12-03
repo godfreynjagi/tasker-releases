@@ -151,8 +151,78 @@ if IS_MAC:
 
 import mss
 from PIL import Image, ImageGrab
-from pynput import keyboard as pynput_keyboard
-from pynput import mouse as pynput_mouse
+if not IS_MAC:
+    from pynput import keyboard as pynput_keyboard
+    from pynput import mouse as pynput_mouse
+    Quartz = None
+else:
+    # On modern macOS (15+), pynput calls HIToolbox TSMGetInputSourceProperty on
+    # background threads which triggers a fatal dispatch_assert_queue SIGTRAP crash.
+    # Use native Quartz CoreGraphics directly instead.
+    pynput_keyboard = None
+    pynput_mouse = None
+    try:
+        import Quartz
+    except Exception:
+        Quartz = None
+
+
+def _mac_is_accessibility_trusted() -> bool:
+    """Main-thread safe check for macOS Accessibility permission."""
+    if not IS_MAC:
+        return True
+    try:
+        import ctypes
+        app_services = ctypes.CDLL(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+        app_services.AXIsProcessTrusted.restype = ctypes.c_bool
+        return bool(app_services.AXIsProcessTrusted())
+    except Exception:
+        return True
+
+
+class _MacQuartzTyper:
+    """Thread-safe macOS keyboard typer using Quartz CoreGraphics directly (zero HIToolbox)."""
+
+    def __init__(self):
+        self._Q = Quartz
+
+    def _post_keycode(self, keycode: int, unicode_char: str = ""):
+        Q = self._Q
+        if Q is None:
+            return
+        src = Q.CGEventSourceCreate(Q.kCGEventSourceStateHIDSystemState)
+        ev_down = Q.CGEventCreateKeyboardEvent(src, keycode, True)
+        ev_up = Q.CGEventCreateKeyboardEvent(src, keycode, False)
+        if ev_down is not None:
+            Q.CGEventSetFlags(ev_down, 0)
+            if unicode_char:
+                utf16_len = len(unicode_char.encode("utf-16-le")) // 2
+                Q.CGEventKeyboardSetUnicodeString(ev_down, utf16_len, unicode_char)
+            Q.CGEventPost(Q.kCGHIDEventTap, ev_down)
+        time.sleep(0.002)
+        if ev_up is not None:
+            Q.CGEventSetFlags(ev_up, 0)
+            if unicode_char:
+                utf16_len = len(unicode_char.encode("utf-16-le")) // 2
+                Q.CGEventKeyboardSetUnicodeString(ev_up, utf16_len, unicode_char)
+            Q.CGEventPost(Q.kCGHIDEventTap, ev_up)
+
+    def type_char(self, ch: str):
+        if not ch:
+            return
+        if ch == "\n":
+            self._post_keycode(36)  # kVK_Return
+        elif ch == "\t":
+            self._post_keycode(48)  # kVK_Tab
+        elif ch == " ":
+            self._post_keycode(49, " ")  # kVK_Space
+        else:
+            self._post_keycode(0, ch)
+
+    def backspace(self):
+        self._post_keycode(51)  # kVK_Delete (Backspace)
 
 try:
     from PIL import ImageTk
@@ -452,6 +522,10 @@ class TaskerOverlayApp:
         self.typing_cursor = 0
         self.mouse_listener = None
         self.key_listener = None
+        self._mac_poll_after_id = None
+        self._mac_prev_left_down = False
+        self._mac_prev_right_down = False
+        self._mac_prev_esc_down = False
 
         self._build_ui()
         self._apply_lock_state()
@@ -2801,7 +2875,7 @@ class TaskerOverlayApp:
         win.title("macOS Permissions Setup")
         win.attributes("-topmost", True)
         win.configure(bg="#0b1120")
-        win.geometry("430x295+120+100")
+        win.geometry("450x335+120+100")
 
         tk.Label(
             win,
@@ -2818,14 +2892,15 @@ class TaskerOverlayApp:
             fg="#cbd5e1",
             bg="#0b1120",
             justify="left",
-            wraplength=395,
+            wraplength=415,
             font=(UI_FONT, 9),
         ).pack(anchor="w", padx=16, pady=(0, 10))
 
         steps = (
-            "1. Screen Recording — lets Take Screenshot capture questions on your screen.\n"
-            "2. Accessibility — lets Arm Click-to-Type type naturally into your target box.\n\n"
-            "Enable TaskerOverlay (or Terminal / Python) in both panes, then relaunch Tasker once."
+            "1. Drag TaskerOverlay into Applications first (don't run from inside the DMG).\n"
+            "2. Screen Recording — lets Take Screenshot capture questions on your screen.\n"
+            "3. Accessibility — lets Arm Click-to-Type type naturally into your target box.\n\n"
+            "After updating the app, toggle TaskerOverlay OFF then ON again in Accessibility."
         )
         tk.Label(
             win,
@@ -3353,6 +3428,13 @@ class TaskerOverlayApp:
             pass
 
     def _stop_global_listeners(self):
+        if self._mac_poll_after_id is not None:
+            try:
+                self.root.after_cancel(self._mac_poll_after_id)
+            except Exception:
+                pass
+            self._mac_poll_after_id = None
+
         ml = self.mouse_listener
         self.mouse_listener = None
         if ml is not None:
@@ -3368,8 +3450,70 @@ class TaskerOverlayApp:
             except Exception:
                 pass
 
+    def _mac_poll_global_input(self):
+        self._mac_poll_after_id = None
+        with self._state_lock:
+            state = self._typing_state
+            started_at = self._typing_started_at
+
+        if state not in ("armed", "typing") or Quartz is None:
+            return
+
+        try:
+            src_state = Quartz.kCGEventSourceStateCombinedSessionState
+            esc_down = bool(Quartz.CGEventSourceKeyState(src_state, 53))  # 53 = kVK_Escape
+            if esc_down and not self._mac_prev_esc_down:
+                self._mac_prev_esc_down = True
+                self._on_escape_pressed()
+                return
+            self._mac_prev_esc_down = esc_down
+
+            left_down = bool(Quartz.CGEventSourceButtonState(src_state, Quartz.kCGMouseButtonLeft))
+            right_down = bool(Quartz.CGEventSourceButtonState(src_state, Quartz.kCGMouseButtonRight))
+            left_clicked = left_down and not self._mac_prev_left_down
+            right_clicked = right_down and not self._mac_prev_right_down
+            self._mac_prev_left_down = left_down
+            self._mac_prev_right_down = right_down
+
+            if left_clicked or right_clicked:
+                ev = Quartz.CGEventCreate(None)
+                if ev is not None:
+                    loc = Quartz.CGEventGetLocation(ev)
+                    px, py = int(loc.x), int(loc.y)
+                    if not self._is_point_in_overlay(px, py):
+                        if state == "armed" and left_clicked:
+                            self._begin_typing_after_click()
+                        elif state == "typing" and (time.monotonic() - started_at) > 0.35:
+                            self._pause_typing_internal(
+                                reason="Auto-paused (you clicked elsewhere on the page). Click Resume then click your text box."
+                            )
+                            return
+        except Exception:
+            pass
+
+        with self._state_lock:
+            still_active = self._typing_state in ("armed", "typing")
+        if still_active:
+            self._mac_poll_after_id = self.root.after(20, self._mac_poll_global_input)
+
     def _start_global_listeners(self):
         self._stop_global_listeners()
+
+        if IS_MAC:
+            if Quartz is None:
+                self.status_var.set("macOS Quartz framework unavailable — reinstall TaskerOverlay.")
+                return
+            try:
+                src_state = Quartz.kCGEventSourceStateCombinedSessionState
+                self._mac_prev_left_down = bool(Quartz.CGEventSourceButtonState(src_state, Quartz.kCGMouseButtonLeft))
+                self._mac_prev_right_down = bool(Quartz.CGEventSourceButtonState(src_state, Quartz.kCGMouseButtonRight))
+                self._mac_prev_esc_down = bool(Quartz.CGEventSourceKeyState(src_state, 53))
+            except Exception:
+                self._mac_prev_left_down = False
+                self._mac_prev_right_down = False
+                self._mac_prev_esc_down = False
+            self._mac_poll_after_id = self.root.after(20, self._mac_poll_global_input)
+            return
 
         def on_click(x, y, button, pressed):
             if not pressed:
@@ -3419,11 +3563,6 @@ class TaskerOverlayApp:
             self.key_listener.start()
         except Exception:
             self.key_listener = None
-
-        if IS_MAC and (self.mouse_listener is None or self.key_listener is None):
-            self.status_var.set(
-                "macOS Accessibility permission needed for Click-to-Type. Click 'Mac Setup' above."
-            )
 
     def _on_escape_pressed(self):
         with self._state_lock:
@@ -3537,6 +3676,16 @@ class TaskerOverlayApp:
             self.status_var.set("Generate or enter an answer before arming.")
             return
 
+        if IS_MAC and not _mac_is_accessibility_trusted():
+            self.status_var.set(
+                "Enable Accessibility for TaskerOverlay in System Settings (toggle OFF/ON after updates)."
+            )
+            self.show_mac_permissions_dialog(
+                "macOS Accessibility permission is OFF for this build of TaskerOverlay.\n"
+                "Open Accessibility Settings below and enable TaskerOverlay (if already checked from an older version, toggle it OFF then ON again), then click Arm Click-to-Type."
+            )
+            return
+
         self._update_cached_bounds()
         self.typing_source_text = text
         self.typing_cursor = max(0, min(start_idx, len(text)))
@@ -3627,7 +3776,9 @@ class TaskerOverlayApp:
 
     def _safe_type_char(self, kb, ch: str):
         try:
-            if ch == "\n":
+            if IS_MAC:
+                kb.type_char(ch)
+            elif ch == "\n":
                 kb.press(pynput_keyboard.Key.enter)
                 kb.release(pynput_keyboard.Key.enter)
             else:
@@ -3637,13 +3788,16 @@ class TaskerOverlayApp:
 
     def _safe_backspace(self, kb):
         try:
-            kb.press(pynput_keyboard.Key.backspace)
-            kb.release(pynput_keyboard.Key.backspace)
+            if IS_MAC:
+                kb.backspace()
+            else:
+                kb.press(pynput_keyboard.Key.backspace)
+                kb.release(pynput_keyboard.Key.backspace)
         except Exception:
             pass
 
     def _type_humanized(self, text: str, start_idx: int, session_id: int):
-        kb = pynput_keyboard.Controller()
+        kb = _MacQuartzTyper() if IS_MAC else pynput_keyboard.Controller()
         total = len(text)
         if start_idx >= total:
             self.root.after(0, lambda: self._on_typing_finished(session_id))
