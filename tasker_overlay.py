@@ -19,6 +19,7 @@ import os
 import platform
 import random
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,31 @@ from tkinter import ttk, simpledialog, filedialog, messagebox
 import urllib.error
 import urllib.request
 import uuid
+
+
+def _build_ssl_context():
+    """Build a verified HTTPS SSLContext using certifi or the OS CA bundle (fixes macOS PyInstaller SSL errors)."""
+    try:
+        import certifi
+        ca_path = certifi.where()
+        if ca_path and os.path.exists(ca_path):
+            return ssl.create_default_context(cafile=ca_path)
+    except Exception:
+        pass
+    for candidate in (
+        "/etc/ssl/cert.pem",
+        "/private/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+    ):
+        if os.path.exists(candidate):
+            try:
+                return ssl.create_default_context(cafile=candidate)
+            except Exception:
+                pass
+    return ssl.create_default_context()
+
+
+_SSL_CONTEXT = _build_ssl_context()
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -2413,7 +2439,7 @@ class TaskerOverlayApp:
             method="GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with urllib.request.urlopen(req, timeout=15, context=_SSL_CONTEXT) as resp:
                 raw_body = resp.read().decode("utf-8", errors="ignore")
                 data = self._decode_json_response(raw_body)
                 if not data.get("valid"):
@@ -2539,7 +2565,7 @@ class TaskerOverlayApp:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=75) as resp:
+            with urllib.request.urlopen(req, timeout=75, context=_SSL_CONTEXT) as resp:
                 raw_body = resp.read().decode("utf-8", errors="ignore")
                 data = json.loads(raw_body)
             self.root.after(0, lambda d=data: self._on_quiz_pdf_uploaded(d))
@@ -2601,7 +2627,7 @@ class TaskerOverlayApp:
                         headers={"Authorization": f"Bearer {self.license_key}"},
                         method="DELETE",
                     )
-                    urllib.request.urlopen(req, timeout=10).read()
+                    urllib.request.urlopen(req, timeout=10, context=_SSL_CONTEXT).read()
                 except Exception:
                     pass
             threading.Thread(target=_delete_remote, daemon=True).start()
@@ -3192,7 +3218,7 @@ class TaskerOverlayApp:
         )
 
         try:
-            with urllib.request.urlopen(req, timeout=65) as resp:
+            with urllib.request.urlopen(req, timeout=65, context=_SSL_CONTEXT) as resp:
                 raw_body = resp.read().decode("utf-8", errors="ignore")
                 data = self._decode_json_response(raw_body)
                 answer = (data.get("humanizedAnswer") or "").strip()
